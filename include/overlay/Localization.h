@@ -5,8 +5,10 @@
 
 namespace loc
 {
-	enum class Lang { English = 0, Japanese = 1, Chinese = 2, Ukrainian = 3 };
-	constexpr int kLangCount = 4;
+	// Ukrainian keeps index 3 so profiles saved by earlier builds of this fork stay valid;
+	// upstream's Korean (3 there) is 4 here.
+	enum class Lang { English = 0, Japanese = 1, Chinese = 2, Ukrainian = 3, Korean = 4 };
+	constexpr int kLangCount = 5;
 
 	void SetLanguage(Lang lang);
 	Lang Current();

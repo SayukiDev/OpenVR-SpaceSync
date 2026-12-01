@@ -368,3 +368,5 @@
   "Масштаб" },
 { "HMD Scale",
   "Масштаб шолома" },
+{ "OpenHouse is installed and takes care of your base stations itself, so Lock Base Stations is not needed and stays off.",
+  "OpenHouse встановлено, і він сам керує базовими станціями, тому «Закріпити базові станції» не потрібне й лишається вимкненим." },
