@@ -39,7 +39,7 @@ done
 [ -n "$VRPATHREG" ] || { echo "SteamVR not found — install SteamVR first / спершу встанови SteamVR"; exit 1; }
 
 if [ -f "$SRC/CMakeLists.txt" ]; then
-  say "Building / Збираю (кілька хвилин)"
+  say "Building C++ driver / Збираю драйвер"
   command -v cmake >/dev/null && command -v g++ >/dev/null || {
     echo "Need cmake, ninja and g++ (sudo dnf install cmake ninja-build gcc-c++ vulkan-loader-devel)"; exit 1; }
   if [ ! -f "$BUILD/build.ninja" ] && [ ! -f "$BUILD/Makefile" ]; then
@@ -47,15 +47,26 @@ if [ -f "$SRC/CMakeLists.txt" ]; then
     cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
           -DSDL_X11_XSCRNSAVER=OFF -DSDL_X11_XTEST=OFF >/dev/null
   fi
-  cmake --build "$BUILD" >/dev/null
-elif [ ! -x "$BUILD/SpaceSync" ] || [ ! -f "$BUILD/driver_spacesync.so" ]; then
-  echo "Prebuilt binaries not found in $BUILD"; exit 1
+  cmake --build "$BUILD" --target driver_spacesync >/dev/null
+elif [ ! -f "$BUILD/driver_spacesync.so" ]; then
+  echo "Prebuilt driver_spacesync.so not found in $BUILD"; exit 1
+fi
+
+OVERLAY_BIN="$BUILD/SpaceSync"
+if [ -f "$SRC/overlay-rs/Cargo.toml" ]; then
+  say "Building Rust+GPUI overlay"
+  command -v cargo >/dev/null || {
+    echo "Need cargo / Rust toolchain to build the SpaceSync overlay"; exit 1; }
+  cargo build --release --manifest-path "$SRC/overlay-rs/Cargo.toml"
+  OVERLAY_BIN="$SRC/overlay-rs/target/release/SpaceSync"
+elif [ ! -x "$OVERLAY_BIN" ]; then
+  echo "Prebuilt SpaceSync binary not found in $BUILD"; exit 1
 fi
 
 say "Copying files / Копіюю файли → $APP"
 pkill -x SpaceSync 2>/dev/null && sleep 1 || true
 mkdir -p "$APP/sound/uk" "$APP/images" "$APP/fonts" "$APP/driver/bin/linux64"
-cp "$BUILD/SpaceSync" "$SRC/3rdparty/OpenVR/bin/linux64/libopenvr_api.so" "$APP/"
+cp "$OVERLAY_BIN" "$SRC/3rdparty/OpenVR/bin/linux64/libopenvr_api.so" "$APP/"
 cp "$SRC/resources/manifest.vrmanifest" "$SRC/resources/LICENSE" "$SRC/resources/LICENSE.txt" \
    "$SRC/resources/LICENSES" "$SRC/NOTICE.md" "$APP/"
 cp "$SRC/resources/icon_v2.png" "$APP/icon.png"
