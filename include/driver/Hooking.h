@@ -6,11 +6,13 @@
 #ifdef _WIN32
 #include <MinHook.h>
 #else
+#include <cstdio>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
 
 class IHook
@@ -29,6 +31,7 @@ public:
 	static void DestroyAll();
 
 private:
+	static std::mutex hooksMutex;
 	static std::map<std::string, IHook *> hooks;
 };
 
@@ -43,12 +46,19 @@ public:
 	// Every object of that class shares the vtable, which is what we want here.
 	bool CreateHookInObjectVTable(void *object, int vtableOffset, void *detourFunction)
 	{
-		void **vtable = *((void ***)object);
-		slot = &vtable[vtableOffset];
-		if (*slot == detourFunction)
+		if (!object || vtableOffset < 0 || !detourFunction)
 			return false;
 
-		originalFunc = (FuncType)*slot;
+		void **vtable = *((void ***)object);
+		if (!vtable)
+			return false;
+
+		slot = &vtable[vtableOffset];
+		void *current = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+		if (current == detourFunction)
+			return false;
+
+		originalFunc = (FuncType)current;
 		if (!WriteSlot(detourFunction))
 		{
 			LOG("Failed to make vtable writable for %s", name.c_str());
@@ -66,21 +76,59 @@ public:
 	void Destroy()
 	{
 		// Only put the original back if nobody hooked on top of us since.
-		if (enabled && slot && *slot == detour)
+		if (enabled && slot && __atomic_load_n(slot, __ATOMIC_ACQUIRE) == detour)
 			WriteSlot((void *)originalFunc);
 		enabled = false;
 	}
 
 private:
+	static int QueryAddressProt(const void *addr)
+	{
+		FILE *f = fopen("/proc/self/maps", "re");
+		if (!f)
+			return -1;
+		int prot = -1;
+		char line[512];
+		uintptr_t target = (uintptr_t)addr;
+		while (fgets(line, sizeof line, f))
+		{
+			unsigned long lo = 0, hi = 0;
+			char perms[8] = {};
+			if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) == 3 && target >= (uintptr_t)lo && target < (uintptr_t)hi)
+			{
+				prot = 0;
+				if (perms[0] == 'r') prot |= PROT_READ;
+				if (perms[1] == 'w') prot |= PROT_WRITE;
+				if (perms[2] == 'x') prot |= PROT_EXEC;
+				break;
+			}
+		}
+		fclose(f);
+		return prot;
+	}
+
 	bool WriteSlot(void *value)
 	{
 		long page = sysconf(_SC_PAGESIZE);
-		void *start = (void *)((uintptr_t)slot & ~(uintptr_t)(page - 1));
-		// The slot may straddle a page boundary, so unprotect two pages.
-		if (mprotect(start, page * 2, PROT_READ | PROT_WRITE) != 0)
+		if (page <= 0)
+			page = 4096;
+
+		uintptr_t startAddr = (uintptr_t)slot & ~(uintptr_t)(page - 1);
+		uintptr_t endAddr = ((uintptr_t)slot + sizeof(void *) - 1) & ~(uintptr_t)(page - 1);
+		size_t span = (size_t)(endAddr - startAddr) + (size_t)page;
+
+		int origProt = QueryAddressProt(slot);
+		if (origProt < 0)
+			origProt = PROT_READ;
+
+		const bool needProtect = (origProt & PROT_WRITE) == 0;
+		if (needProtect && mprotect((void *)startAddr, span, origProt | PROT_READ | PROT_WRITE) != 0)
 			return false;
-		*slot = value;
-		mprotect(start, page * 2, PROT_READ);
+
+		__atomic_store_n(slot, value, __ATOMIC_RELEASE);
+
+		if (needProtect)
+			mprotect((void *)startAddr, span, origProt);
 		return true;
 	}
 
@@ -90,9 +138,14 @@ private:
 #else
 	bool CreateHookInObjectVTable(void *object, int vtableOffset, void *detourFunction)
 	{
+		if (!object || vtableOffset < 0 || !detourFunction)
+			return false;
+
 		// For virtual objects, VC++ adds a pointer to the vtable as the first member.
 		// To access the vtable, we simply dereference the object.
 		void **vtable = *((void ***)object);
+		if (!vtable)
+			return false;
 
 		// The vtable itself is an array of pointers to member functions,
 		// in the order they were declared in.

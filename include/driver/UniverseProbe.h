@@ -131,6 +131,15 @@ namespace universe
 		double lastSummary = 0.0;
 		Summary minute;
 
+		std::string resolvedPath() const
+		{
+#ifndef _WIN32
+			if (path.find('/') == std::string::npos)
+				return platform::DataDir() + "/" + path;
+#endif
+			return path;
+		}
+
 		bool ensureOpen()
 		{
 			if (file)
@@ -138,7 +147,15 @@ namespace universe
 			if (openTried)
 				return false;
 			openTried = true;
-			FILE* existing = fopen(path.c_str(), "rb");
+			const std::string target = resolvedPath();
+#ifdef _WIN32
+			const char* readMode = "rb";
+			const char* appendMode = "a";
+#else
+			const char* readMode = "rbe";
+			const char* appendMode = "ae";
+#endif
+			FILE* existing = fopen(target.c_str(), readMode);
 			if (existing)
 			{
 				long long size = 0;
@@ -147,12 +164,13 @@ namespace universe
 				fclose(existing);
 				if (size > 50ll * 1024 * 1024)
 				{
-					std::string old = path.substr(0, path.rfind('.')) + ".old.log";
+					size_t dot = target.rfind('.');
+					std::string old = (dot == std::string::npos ? target : target.substr(0, dot)) + ".old.log";
 					remove(old.c_str());
-					rename(path.c_str(), old.c_str());
+					rename(target.c_str(), old.c_str());
 				}
 			}
-			file = fopen(path.c_str(), "a");
+			file = fopen(target.c_str(), appendMode);
 			if (!file)
 				return false;
 			line("SESSION universe probe started (raw SteamVR poses, before any SpaceSync transform)");

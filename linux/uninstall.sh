@@ -9,18 +9,32 @@ if pgrep -x vrserver >/dev/null || pgrep -x vrmonitor >/dev/null; then
   exit 2
 fi
 
-STEAM_CFG=""; VRPATHREG=""
+STEAM_CFG=""; VRPATHREG=""; STEAM_FLATPAK=0
 for root in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
-  for lib in "$root" $(grep -o '"path"[[:space:]]*"[^"]*"' "$root/steamapps/libraryfolders.vdf" 2>/dev/null | cut -d'"' -f4); do
+  while IFS= read -r lib; do
+    [ -n "$lib" ] || continue
     if [ -x "$lib/steamapps/common/SteamVR/bin/vrpathreg.sh" ]; then
-      VRPATHREG="$lib/steamapps/common/SteamVR/bin/vrpathreg.sh"; STEAM_CFG="$root/config"; break 2
+      VRPATHREG="$lib/steamapps/common/SteamVR/bin/vrpathreg.sh"
+      STEAM_CFG="$root/config"
+      case "$root" in
+        "$HOME/.var/app/com.valvesoftware.Steam/"*) STEAM_FLATPAK=1 ;;
+      esac
+      break 2
     fi
-  done
+  done < <(
+    printf '%s\n' "$root"
+    grep -o '"path"[[:space:]]*"[^"]*"' "$root/steamapps/libraryfolders.vdf" 2>/dev/null | cut -d'"' -f4 || true
+  )
 done
 
+ENV_ARGS=()
+if [ "$STEAM_FLATPAK" -eq 1 ]; then
+  ENV_ARGS=(XDG_CONFIG_HOME="$HOME/.var/app/com.valvesoftware.Steam/config")
+fi
+
 pkill -x SpaceSync 2>/dev/null || true
-[ -x "$APP/SpaceSync" ] && "$APP/SpaceSync" -removemanifest || true
-[ -n "$VRPATHREG" ] && "$VRPATHREG" removedriver "$APP/driver" >/dev/null || true
+[ -x "$APP/SpaceSync" ] && env "${ENV_ARGS[@]}" "$APP/SpaceSync" -removemanifest || true
+[ -n "$VRPATHREG" ] && env "${ENV_ARGS[@]}" "$VRPATHREG" removedriver "$APP/driver" >/dev/null || true
 
 if [ -n "$STEAM_CFG" ]; then
   python3 - "$STEAM_CFG" "$APP/spacecalibrator-before.json" <<'PY'

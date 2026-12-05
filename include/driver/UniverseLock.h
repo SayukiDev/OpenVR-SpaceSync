@@ -4,14 +4,20 @@
 #pragma once
 
 #include "PoseMath.h"
+#include "Platform.h"
 
 #include <openvr_driver.h>
 
+#include <cmath>
 #include <cstdio>
 #include <deque>
+#include <fstream>
 #include <functional>
+#include <iomanip>
+#include <locale>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <string>
 
 namespace universe
@@ -399,27 +405,42 @@ namespace universe
 			say(buf);
 		}
 
+		std::string resolvedPath() const
+		{
+#ifndef _WIN32
+			if (path.find('/') == std::string::npos)
+				return platform::DataDir() + "/" + path;
+#endif
+			return path;
+		}
+
 		void ensureLoaded()
 		{
 			if (loaded)
 				return;
 			loaded = true;
-			FILE* f = std::fopen(path.c_str(), "r");
-			if (!f)
+			std::ifstream in(resolvedPath());
+			if (!in)
 				return;
-			char serial[128];
-			Frame fr;
-			char header[64];
+			in.imbue(std::locale::classic());
+			std::string header;
 			int version = 0;
-			if (std::fscanf(f, "%63s %d", header, &version) == 2 && std::string(header) == "SpaceSyncLock" && version == 1)
+			if ((in >> header >> version) && header == "SpaceSyncLock" && version == 1)
 			{
-				while (std::fscanf(f, "%127s %lf %lf %lf %lf %lf %lf %lf", serial, &fr.q.w, &fr.q.x, &fr.q.y, &fr.q.z, &fr.t.v[0], &fr.t.v[1], &fr.t.v[2]) == 8)
+				std::string serial;
+				Frame fr;
+				while (in >> serial >> fr.q.w >> fr.q.x >> fr.q.y >> fr.q.z >> fr.t.v[0] >> fr.t.v[1] >> fr.t.v[2])
 				{
+					if (!std::isfinite(fr.q.w) || !std::isfinite(fr.q.x) || !std::isfinite(fr.q.y) || !std::isfinite(fr.q.z)
+						|| !std::isfinite(fr.t.v[0]) || !std::isfinite(fr.t.v[1]) || !std::isfinite(fr.t.v[2]))
+						continue;
+					double n2 = fr.q.w * fr.q.w + fr.q.x * fr.q.x + fr.q.y * fr.q.y + fr.q.z * fr.q.z;
+					if (n2 < 0.25)
+						continue;
 					fr.q = quaternionNormalize(fr.q);
 					refs[serial] = fr;
 				}
 			}
-			std::fclose(f);
 			char buf[160];
 			std::snprintf(buf, sizeof buf, "Lock Base Stations: loaded reference for %u base stations", (uint32_t)refs.size());
 			say(buf);
@@ -428,14 +449,34 @@ namespace universe
 		void save()
 		{
 			dirty = false;
-			FILE* f = std::fopen(path.c_str(), "w");
-			if (!f)
-				return;
-			std::fprintf(f, "SpaceSyncLock 1\n");
+			std::ostringstream oss;
+			oss.imbue(std::locale::classic());
+			oss << "SpaceSyncLock 1\n" << std::fixed << std::setprecision(9);
 			for (const auto& kv : refs)
-				std::fprintf(f, "%s %.9f %.9f %.9f %.9f %.9f %.9f %.9f\n", kv.first.c_str(), kv.second.q.w, kv.second.q.x, kv.second.q.y, kv.second.q.z,
-					kv.second.t.v[0], kv.second.t.v[1], kv.second.t.v[2]);
-			std::fclose(f);
+			{
+				oss << kv.first << ' '
+					<< kv.second.q.w << ' ' << kv.second.q.x << ' ' << kv.second.q.y << ' ' << kv.second.q.z << ' '
+					<< kv.second.t.v[0] << ' ' << kv.second.t.v[1] << ' ' << kv.second.t.v[2] << '\n';
+			}
+
+			const std::string target = resolvedPath();
+#ifndef _WIN32
+			const std::string tmp = target + ".tmp";
+			{
+				std::ofstream out(tmp, std::ios::trunc);
+				if (!out)
+					return;
+				out << oss.str();
+				if (!out)
+					return;
+			}
+			std::rename(tmp.c_str(), target.c_str());
+#else
+			std::ofstream out(target, std::ios::trunc);
+			if (!out)
+				return;
+			out << oss.str();
+#endif
 		}
 	};
 }

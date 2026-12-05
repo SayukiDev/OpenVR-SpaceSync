@@ -43,57 +43,64 @@ static void DetourTrackedDevicePoseUpdated006(void* _this, uint32_t unWhichDevic
 	}
 }
 
-static void *DetourGetGenericInterface(void* _this, const char *pchInterfaceVersion, vr::EVRInitError *peError)
+static void HookHostInterface(const char *pchInterfaceVersion, void *interfacePtr)
 {
-	TRACE("ServerTrackedDeviceProvider::DetourGetGenericInterface(%s)", pchInterfaceVersion);
-	auto originalInterface = GetGenericInterfaceHook.originalFunc(_this, pchInterfaceVersion, peError);
+	if (!pchInterfaceVersion || !interfacePtr)
+		return;
 
 	std::string iface(pchInterfaceVersion);
 	if (iface == "IVRServerDriverHost_005")
 	{
 		if (!IHook::Exists(TrackedDevicePoseUpdatedHook005.name))
 		{
-			TrackedDevicePoseUpdatedHook005.CreateHookInObjectVTable(originalInterface, 1, (void *)&DetourTrackedDevicePoseUpdated005);
-			IHook::Register(&TrackedDevicePoseUpdatedHook005);
+			if (TrackedDevicePoseUpdatedHook005.CreateHookInObjectVTable(interfacePtr, 1, (void *)&DetourTrackedDevicePoseUpdated005))
+				IHook::Register(&TrackedDevicePoseUpdatedHook005);
 		}
 	}
 	else if (iface == "IVRServerDriverHost_006")
 	{
 		if (!IHook::Exists(TrackedDevicePoseUpdatedHook006.name))
 		{
-			TrackedDevicePoseUpdatedHook006.CreateHookInObjectVTable(originalInterface, 1, (void *)&DetourTrackedDevicePoseUpdated006);
-			IHook::Register(&TrackedDevicePoseUpdatedHook006); 
+			if (TrackedDevicePoseUpdatedHook006.CreateHookInObjectVTable(interfacePtr, 1, (void *)&DetourTrackedDevicePoseUpdated006))
+				IHook::Register(&TrackedDevicePoseUpdatedHook006);
 		}
 	}
+}
 
+static void *DetourGetGenericInterface(void* _this, const char *pchInterfaceVersion, vr::EVRInitError *peError)
+{
+	TRACE("ServerTrackedDeviceProvider::DetourGetGenericInterface(%s)", pchInterfaceVersion ? pchInterfaceVersion : "(null)");
+	auto originalInterface = GetGenericInterfaceHook.originalFunc(_this, pchInterfaceVersion, peError);
+	HookHostInterface(pchInterfaceVersion, originalInterface);
 	return originalInterface;
 }
 
 void InjectHooks(vr::IVRDriverContext *pDriverContext)
 {
-#ifndef _WIN32
-	GetGenericInterfaceHook.CreateHookInObjectVTable(pDriverContext, 0, (void *)&DetourGetGenericInterface);
-	IHook::Register(&GetGenericInterfaceHook);
+	if (!pDriverContext)
+		return;
 
-	// Our own host was fetched before the hook above existed. All drivers share the
-	// host's vtable, so hooking it here covers drivers that loaded before us too.
-	if (vr::VRServerDriverHost() && !IHook::Exists(TrackedDevicePoseUpdatedHook006.name))
-	{
-		if (TrackedDevicePoseUpdatedHook006.CreateHookInObjectVTable(vr::VRServerDriverHost(), 1, (void *)&DetourTrackedDevicePoseUpdated006))
-			IHook::Register(&TrackedDevicePoseUpdatedHook006);
-	}
-#else
+#ifdef _WIN32
 	auto err = MH_Initialize();
-	if (err == MH_OK)
-	{
-		GetGenericInterfaceHook.CreateHookInObjectVTable(pDriverContext, 0, (void *)&DetourGetGenericInterface);
-		IHook::Register(&GetGenericInterfaceHook);
-	}
-	else
+	if (err != MH_OK)
 	{
 		LOG("MH_Initialize error: %s", MH_StatusToString(err));
+		return;
 	}
 #endif
+
+	// Hook both host interface versions up front so drivers that loaded before us
+	// (whether on IVRServerDriverHost_005 or _006) are intercepted too.
+	for (const char *ver : { "IVRServerDriverHost_005", "IVRServerDriverHost_006" })
+	{
+		vr::EVRInitError hostErr = vr::VRInitError_None;
+		void *host = pDriverContext->GetGenericInterface(ver, &hostErr);
+		if (host && hostErr == vr::VRInitError_None)
+			HookHostInterface(ver, host);
+	}
+
+	if (GetGenericInterfaceHook.CreateHookInObjectVTable(pDriverContext, 0, (void *)&DetourGetGenericInterface))
+		IHook::Register(&GetGenericInterfaceHook);
 }
 
 void DisableHooks()

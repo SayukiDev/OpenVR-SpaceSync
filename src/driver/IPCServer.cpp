@@ -95,6 +95,13 @@ void IPCServer::Run()
 	}
 
 	wakeFd = eventfd(0, EFD_CLOEXEC);
+	if (wakeFd < 0)
+	{
+		LOG("IPC eventfd() failed: %s", strerror(errno));
+		close(listenFd);
+		listenFd = -1;
+		return;
+	}
 	running = true;
 	mainThread = std::thread(RunThread, this);
 }
@@ -146,8 +153,18 @@ void IPCServer::RunThread(IPCServer *_this)
 			int fd = accept4(_this->listenFd, nullptr, nullptr, SOCK_CLOEXEC);
 			if (fd >= 0)
 			{
-				LOG("IPC client connected");
-				_this->clients.insert(fd);
+				ucred cred = {};
+				socklen_t credLen = sizeof cred;
+				if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &credLen) != 0 || cred.uid != geteuid())
+				{
+					LOG("IPC rejected connection from uid %u", (unsigned)cred.uid);
+					close(fd);
+				}
+				else
+				{
+					LOG("IPC client connected");
+					_this->clients.insert(fd);
+				}
 			}
 		}
 
@@ -157,8 +174,8 @@ void IPCServer::RunThread(IPCServer *_this)
 				continue;
 
 			int fd = fds[i].fd;
-			protocol::Request request;
-			protocol::Response response;
+			protocol::Request request = {};
+			protocol::Response response = {};
 			ssize_t n = recv(fd, &request, sizeof request, 0);
 			bool ok = n == (ssize_t)sizeof request;
 			if (ok)

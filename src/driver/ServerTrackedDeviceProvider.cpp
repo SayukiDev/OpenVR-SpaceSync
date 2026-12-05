@@ -41,6 +41,12 @@ vr::EVRInitError ServerTrackedDeviceProvider::Init(vr::IVRDriverContext* pDriver
 	OpenLogFile();
 	LOG("SpaceSync driver " SPACECAL_VERSION_STRING " loaded");
 
+#ifndef _WIN32
+	universeLock.path = platform::DataDir() + "/spacesync_lock.txt";
+	universeProbe.path = platform::DataDir() + "/spacesync_universe.log";
+#endif
+	universeLock.log = [](const std::string& s) { LOG("%s", s.c_str()); };
+
 	memset(transforms, 0, vr::k_unMaxTrackedDeviceCount * sizeof(DeviceTransform));
 	memset(slamSync, 0, sizeof slamSync);
 
@@ -60,12 +66,15 @@ vr::EVRInitError ServerTrackedDeviceProvider::Init(vr::IVRDriverContext* pDriver
 
 void ServerTrackedDeviceProvider::Cleanup()
 {
+	TRACE("ServerTrackedDeviceProvider::Cleanup()");
+	DisableHooks();
+	{
+		// Wait for any in-flight HandleDevicePoseUpdated call to finish before tearing down.
+		std::lock_guard<std::mutex> stateLock(stateMutex);
+	}
+	server.Stop();
 	LOG("SpaceSync driver unloaded");
 	CloseLogFile();
-
-	TRACE("ServerTrackedDeviceProvider::Cleanup()");
-	server.Stop();
-	DisableHooks();
 	VR_CLEANUP_SERVER_DRIVER_CONTEXT();
 }
 
@@ -74,6 +83,7 @@ void ServerTrackedDeviceProvider::SetDeviceTransform(const protocol::SetDeviceTr
 	if (newTransform.openVRID >= vr::k_unMaxTrackedDeviceCount)
 		return;
 
+	std::lock_guard<std::mutex> stateLock(stateMutex);
 	auto& tf = transforms[newTransform.openVRID];
 
 	// Values first, enabled last, so the pose thread never sees enabled with a half-written transform.
@@ -91,6 +101,7 @@ void ServerTrackedDeviceProvider::SetDeviceTransform(const protocol::SetDeviceTr
 
 void ServerTrackedDeviceProvider::SetHmdTracker(const protocol::SetHmdTracker& cmd)
 {
+	std::lock_guard<std::mutex> stateLock(stateMutex);
 	const bool wasEnabled = hmdTracker.enabled.load(std::memory_order_acquire);
 	if (!cmd.enabled)
 		hmdTracker.enabled.store(false, std::memory_order_release);
@@ -292,12 +303,14 @@ void ServerTrackedDeviceProvider::UpdateEffectiveOffsets()
 
 void ServerTrackedDeviceProvider::SetSlamSync(const protocol::SetSlamSync& cmd)
 {
+	std::lock_guard<std::mutex> stateLock(stateMutex);
 	if (cmd.openVRID < vr::k_unMaxTrackedDeviceCount)
 		slamSync[cmd.openVRID] = cmd.enabled;
 }
 
 void ServerTrackedDeviceProvider::SetOneEuro(const protocol::SetOneEuro& cmd)
 {
+	std::lock_guard<std::mutex> stateLock(stateMutex);
 	auto toParams = [](const protocol::OneEuroParams& p) {
 		oneeuro::Params out;
 		out.minCutoff = p.minCutoff < 0.01 ? 0.01 : p.minCutoff;
@@ -356,8 +369,6 @@ void ServerTrackedDeviceProvider::SetOneEuro(const protocol::SetOneEuro& cmd)
 
 void ServerTrackedDeviceProvider::SetUniverseLock(const protocol::SetUniverseLock& cmd)
 {
-	if (!universeLock.log)
-		universeLock.log = [](const std::string& s) { LOG("%s", s.c_str()); };
 	universeLock.configure(cmd.enabled, cmd.calibrating, cmd.command);
 }
 
@@ -441,6 +452,18 @@ void ServerTrackedDeviceProvider::UpdateDrift(const vr::HmdQuaternion_t& correct
 
 void ServerTrackedDeviceProvider::GetStatus(protocol::DriverStatus& status)
 {
+	{
+		universe::LockStatus ls = universeLock.status();
+		status.lockState = ls.state;
+		status.lockBases = ls.bases;
+		status.lockHeldJumps = ls.heldJumps;
+		status.lockLargestHeldM = ls.largestHeldM;
+		status.lockOffsetM = ls.offsetM;
+		status.lockOffsetDeg = ls.offsetDeg;
+		status.lockInconsistentM = ls.inconsistentM;
+	}
+
+	std::lock_guard<std::mutex> stateLock(stateMutex);
 	status.driftValid = drift.valid;
 	status.mountShiftSuspected = mount.suspected;
 	status.tiltDeg = mount.tiltDeg;
@@ -465,17 +488,6 @@ void ServerTrackedDeviceProvider::GetStatus(protocol::DriverStatus& status)
 		status.stayRescues = stayShared.rescues;
 		status.stayYawDeg = stay::Deg(stayShared.correction.yaw);
 		status.stayShiftM = stay::NormH(stayShared.correction.t);
-	}
-
-	{
-		universe::LockStatus ls = universeLock.status();
-		status.lockState = ls.state;
-		status.lockBases = ls.bases;
-		status.lockHeldJumps = ls.heldJumps;
-		status.lockLargestHeldM = ls.largestHeldM;
-		status.lockOffsetM = ls.offsetM;
-		status.lockOffsetDeg = ls.offsetDeg;
-		status.lockInconsistentM = ls.inconsistentM;
 	}
 
 	std::lock_guard<std::mutex> lock(effectiveMutex);
@@ -1045,17 +1057,19 @@ bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr:
 		return true;
 
 	{
+		const uint32_t hmdID = hmdTracker.hmdID.load(std::memory_order_relaxed);
 		LARGE_INTEGER probeNow;
 		QueryPerformanceCounter(&probeNow);
 		double probeSeconds = QpcSeconds(probeNow);
-		universeProbe.onPose(openVRID, pose, probeSeconds, hmdTracker.hmdID);
+		universeProbe.onPose(openVRID, pose, probeSeconds, hmdID);
 		universe::Summary sum;
-		if (openVRID == hmdTracker.hmdID && universeProbe.takeSummary(sum, probeSeconds))
+		if (openVRID == hmdID && universeProbe.takeSummary(sum, probeSeconds))
 			LOG("Universe probe (last minute): base station updates %u, base moves %u, device frame changes %u (universe jumps %u, reference switches %u of which inconsistent %u, unmatched %u), capture windows %u",
 				sum.baseUpdates, sum.baseChanges, sum.frameChanges, sum.frameJumps, sum.referenceSwitches, sum.inconsistentSwitches, sum.unmatched, sum.events);
-		universeLock.apply(openVRID, pose, probeSeconds, hmdTracker.hmdID);
+		universeLock.apply(openVRID, pose, probeSeconds, hmdID);
 	}
 
+	std::lock_guard<std::mutex> stateLock(stateMutex);
 	const bool overrideEnabled = hmdTracker.enabled.load(std::memory_order_acquire);
 	const bool followSlam = overrideEnabled && hmdTracker.followSlam;
 

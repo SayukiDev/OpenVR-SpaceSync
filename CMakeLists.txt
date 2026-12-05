@@ -21,6 +21,7 @@ option(ENABLE_VULKAN_VALIDATION "Enable Vulkan validation layers" OFF)
 set(OpenVR_ROOT ${CMAKE_SOURCE_DIR}/3rdparty/OpenVR)
 
 find_package(OpenVR REQUIRED)
+find_package(Threads REQUIRED)
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
@@ -73,7 +74,11 @@ if (MSVC)
     target_compile_options(SpaceSync PRIVATE /bigobj)
 else ()
     # The bundled Eigen predates GCC 14's stricter template checks.
-    target_compile_options(SpaceSync PRIVATE -Wno-template-body)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-Wno-template-body" HAVE_WNO_TEMPLATE_BODY)
+    if (HAVE_WNO_TEMPLATE_BODY)
+        target_compile_options(SpaceSync PRIVATE -Wno-template-body)
+    endif ()
 endif()
 
 # Windows executable icon
@@ -91,7 +96,7 @@ target_link_libraries(SpaceSync
 )
 
 if (WIN32)
-    target_link_libraries(SpaceSync PRIVATE winmm windowsapp)
+    target_link_libraries(SpaceSync PRIVATE winmm windowsapp version)
 else ()
     # Run next to our own libopenvr_api.so.
     set_target_properties(SpaceSync PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
@@ -124,6 +129,7 @@ target_link_libraries(driver_spacesync PRIVATE OpenVR::Driver)
 if (WIN32)
     target_link_libraries(driver_spacesync PRIVATE MinHook)
 else ()
+    target_link_libraries(driver_spacesync PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     # Hide everything except HmdDriverFactory so we never clash with other drivers' symbols.
     set_target_properties(driver_spacesync PROPERTIES CXX_VISIBILITY_PRESET hidden)
 endif ()

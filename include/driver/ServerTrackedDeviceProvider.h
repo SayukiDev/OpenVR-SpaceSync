@@ -321,6 +321,7 @@ private:
 	double SlamToCorrectedScale() const { return SlamToCorrectedScaleBase() * (1.0 + refine.scale); }
 
 	IPCServer server;
+	std::mutex stateMutex;
 
 	struct DeviceTransform
 	{
@@ -342,7 +343,7 @@ private:
 		bool slamFallback = true;
 		bool enableAngularVelocity = false;
 		float predictionTime = 1.0f;
-		uint32_t hmdID = vr::k_unTrackedDeviceIndex_Hmd;
+		std::atomic<uint32_t> hmdID{ vr::k_unTrackedDeviceIndex_Hmd };
 		uint32_t trackerID = vr::k_unTrackedDeviceIndexInvalid;
 		vr::HmdQuaternion_t offsetRotation = { 1, 0, 0, 0 };
 		vr::HmdVector3d_t offsetTranslation = { 0, 0, 0 };

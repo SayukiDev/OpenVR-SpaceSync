@@ -13,12 +13,13 @@ void CloseLogFile();
 tm TimeForLog();
 void LogFlush();
 
+#ifdef __GNUC__
+__attribute__((format(printf, 1, 2)))
+#endif
+void LogWrite(const char *fmt, ...);
+
 #ifndef LOG
-#define LOG(fmt, ...) do { \
-	tm logNow = TimeForLog(); \
-	fprintf(LogFile, "[%02d:%02d:%02d] " fmt "\n", logNow.tm_hour, logNow.tm_min, logNow.tm_sec __VA_OPT__(,) __VA_ARGS__); \
-	LogFlush(); \
-} while (0)
+#define LOG(fmt, ...) LogWrite(fmt __VA_OPT__(,) __VA_ARGS__)
 #endif
 
 #define TRACE(...) {}
