@@ -19,30 +19,54 @@ if pgrep -x vrserver >/dev/null || pgrep -x vrmonitor >/dev/null; then
   exit 2
 fi
 
-STEAM_CFG=""; VRPATHREG=""
+STEAM_CFG=""; VRPATHREG=""; STEAM_FLATPAK=0
 for root in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
-  for lib in "$root" $(grep -o '"path"[[:space:]]*"[^"]*"' "$root/steamapps/libraryfolders.vdf" 2>/dev/null | cut -d'"' -f4); do
+  while IFS= read -r lib; do
+    [ -n "$lib" ] || continue
     if [ -x "$lib/steamapps/common/SteamVR/bin/vrpathreg.sh" ]; then
-      VRPATHREG="$lib/steamapps/common/SteamVR/bin/vrpathreg.sh"; STEAM_CFG="$root/config"; break 2
+      VRPATHREG="$lib/steamapps/common/SteamVR/bin/vrpathreg.sh"
+      STEAM_CFG="$root/config"
+      case "$root" in
+        "$HOME/.var/app/com.valvesoftware.Steam/"*) STEAM_FLATPAK=1 ;;
+      esac
+      break 2
     fi
-  done
+  done < <(
+    printf '%s\n' "$root"
+    grep -o '"path"[[:space:]]*"[^"]*"' "$root/steamapps/libraryfolders.vdf" 2>/dev/null | cut -d'"' -f4 || true
+  )
 done
 [ -n "$VRPATHREG" ] || { echo "SteamVR not found — install SteamVR first / спершу встанови SteamVR"; exit 1; }
 
-if [ ! -x "$BUILD/SpaceSync" ] || [ ! -f "$BUILD/driver_spacesync.so" ]; then
-  say "Building / Збираю (кілька хвилин)"
+if [ -f "$SRC/CMakeLists.txt" ]; then
+  say "Building C++ driver / Збираю драйвер"
   command -v cmake >/dev/null && command -v g++ >/dev/null || {
     echo "Need cmake, ninja and g++ (sudo dnf install cmake ninja-build gcc-c++ vulkan-loader-devel)"; exit 1; }
-  ( cd "$SRC" && git submodule update --init --recursive 2>/dev/null || true )
-  cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-        -DSDL_X11_XSCRNSAVER=OFF -DSDL_X11_XTEST=OFF >/dev/null
-  cmake --build "$BUILD" >/dev/null
+  if [ ! -f "$BUILD/build.ninja" ] && [ ! -f "$BUILD/Makefile" ]; then
+    ( cd "$SRC" && git submodule update --init --recursive 2>/dev/null || true )
+    cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          -DSDL_X11_XSCRNSAVER=OFF -DSDL_X11_XTEST=OFF >/dev/null
+  fi
+  cmake --build "$BUILD" --target driver_spacesync >/dev/null
+elif [ ! -f "$BUILD/driver_spacesync.so" ]; then
+  echo "Prebuilt driver_spacesync.so not found in $BUILD"; exit 1
+fi
+
+OVERLAY_BIN="$BUILD/SpaceSync"
+if [ -f "$SRC/overlay-rs/Cargo.toml" ]; then
+  say "Building Rust+GPUI overlay"
+  command -v cargo >/dev/null || {
+    echo "Need cargo / Rust toolchain to build the SpaceSync overlay"; exit 1; }
+  cargo build --release --manifest-path "$SRC/overlay-rs/Cargo.toml"
+  OVERLAY_BIN="$SRC/overlay-rs/target/release/SpaceSync"
+elif [ ! -x "$OVERLAY_BIN" ]; then
+  echo "Prebuilt SpaceSync binary not found in $BUILD"; exit 1
 fi
 
 say "Copying files / Копіюю файли → $APP"
 pkill -x SpaceSync 2>/dev/null && sleep 1 || true
 mkdir -p "$APP/sound/uk" "$APP/images" "$APP/fonts" "$APP/driver/bin/linux64"
-cp "$BUILD/SpaceSync" "$SRC/3rdparty/OpenVR/bin/linux64/libopenvr_api.so" "$APP/"
+cp "$OVERLAY_BIN" "$SRC/3rdparty/OpenVR/bin/linux64/libopenvr_api.so" "$APP/"
 cp "$SRC/resources/manifest.vrmanifest" "$SRC/resources/LICENSE" "$SRC/resources/LICENSE.txt" \
    "$SRC/resources/LICENSES" "$SRC/NOTICE.md" "$APP/"
 cp "$SRC/resources/icon_v2.png" "$APP/icon.png"
@@ -55,7 +79,15 @@ cp "$BUILD/driver_spacesync.so" "$APP/driver/bin/linux64/"
 cp "$SRC/linux/uninstall.sh" "$APP/"
 
 say "Registering the driver with SteamVR / Реєструю драйвер у SteamVR"
-"$VRPATHREG" adddriver "$APP/driver" >/dev/null
+ENV_ARGS=()
+if [ "$STEAM_FLATPAK" -eq 1 ]; then
+  ENV_ARGS=(XDG_CONFIG_HOME="$HOME/.var/app/com.valvesoftware.Steam/config")
+  if command -v flatpak >/dev/null; then
+    flatpak override --user --filesystem="$APP" com.valvesoftware.Steam 2>/dev/null || \
+      echo "Note: grant Flatpak Steam access to $APP (flatpak override --user --filesystem=$APP com.valvesoftware.Steam)"
+  fi
+fi
+env "${ENV_ARGS[@]}" "$VRPATHREG" adddriver "$APP/driver" >/dev/null
 
 say "Switching off Space Calibrator / Вимикаю Space Calibrator"
 python3 - "$STEAM_CFG" "$APP/spacecalibrator-before.json" <<'PY'
@@ -92,8 +124,8 @@ save(saved, before)
 PY
 
 say "Autolaunch with SteamVR / Автозапуск разом зі SteamVR"
-"$APP/SpaceSync" -installmanifest || true
-"$APP/SpaceSync" -activatemultipledrivers || true
+env "${ENV_ARGS[@]}" "$APP/SpaceSync" -installmanifest || true
+env "${ENV_ARGS[@]}" "$APP/SpaceSync" -activatemultipledrivers || true
 
 say "Menu entry / Ярлик у меню"
 mkdir -p "$HOME/.local/share/applications"

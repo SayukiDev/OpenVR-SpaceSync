@@ -1,0 +1,38 @@
+[workspace]
+members = ["."]
+exclude = ["vendor"]
+
+[patch.crates-io]
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+
+[package]
+name = "spacesync-overlay"
+version = "2.7.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "SpaceSync"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+ash = "0.38"
+futures = "0.3"
+gpui = { package = "gpui-pre", version = "0.3.15" }
+gpui-kit = "0.12.0"
+gpui-kit-material = { version = "0.5", features = ["full", "dynamic-color", "embedded-symbols", "serde"] }
+gpui_wgpu = { package = "gpui-pre-wgpu", version = "0.3.15", features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"
+nalgebra = "0.33"
+openvr = { git = "https://github.com/rust-openvr/rust-openvr" }
+openvr_sys = "2.1.4"
+raw-window-handle = "0.6"
+rodio = { version = "0.20", default-features = false, features = ["wav"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zbus = { version = "5", default-features = false, features = ["blocking-api"] }
+
+[profile.dev.package.nalgebra]
+opt-level = 2

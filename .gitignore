@@ -34,9 +34,11 @@ cmake-build-*
 # IDE-specific stuff:
 .idea/
 .vs/
+.worktrees/
 
 # Build Artifacts
 build
+overlay-rs/target/
 
 # Installer inputs staged into bin/ by build.bat (copies of resources/)
 bin/LICENSE
