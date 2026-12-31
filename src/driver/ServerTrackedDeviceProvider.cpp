@@ -39,7 +39,7 @@ vr::EVRInitError ServerTrackedDeviceProvider::Init(vr::IVRDriverContext* pDriver
 	VR_INIT_SERVER_DRIVER_CONTEXT(pDriverContext);
 
 	OpenLogFile();
-	LOG("SpaceSync driver " SPACECAL_VERSION_STRING " loaded");
+	LOG("SpaceSync driver " SPACESYNC_VERSION " loaded");
 
 #ifndef _WIN32
 	universeLock.path = platform::DataDir() + "/spacesync_lock.txt";
@@ -97,6 +97,94 @@ void ServerTrackedDeviceProvider::SetDeviceTransform(const protocol::SetDeviceTr
 		tf.scale = newTransform.scale;
 
 	tf.enabled = newTransform.enabled;
+}
+
+void ServerTrackedDeviceProvider::ApplyDeviceTransform(const DeviceTransform& tf, vr::DriverPose_t& pose)
+{
+	pose.qWorldFromDriverRotation = tf.rotation * pose.qWorldFromDriverRotation;
+
+	pose.vecPosition[0] *= tf.scale;
+	pose.vecPosition[1] *= tf.scale;
+	pose.vecPosition[2] *= tf.scale;
+
+	vr::HmdVector3d_t rotatedTranslation = quaternionRotateVector(tf.rotation, pose.vecWorldFromDriverTranslation);
+	pose.vecWorldFromDriverTranslation[0] = rotatedTranslation.v[0] + tf.translation.v[0];
+	pose.vecWorldFromDriverTranslation[1] = rotatedTranslation.v[1] + tf.translation.v[1];
+	pose.vecWorldFromDriverTranslation[2] = rotatedTranslation.v[2] + tf.translation.v[2];
+}
+
+bool ServerTrackedDeviceProvider::IsReferenceDevice(uint32_t openVRID)
+{
+	auto& known = deviceClasses[openVRID];
+	int32_t deviceClass = known.load(std::memory_order_relaxed);
+	if (deviceClass == vr::TrackedDeviceClass_Invalid)
+	{
+		vr::ETrackedPropertyError err = vr::TrackedProp_Success;
+		vr::PropertyContainerHandle_t container = vr::VRProperties()->TrackedDeviceToPropertyContainer(openVRID);
+		deviceClass = vr::VRProperties()->GetInt32Property(container, vr::Prop_DeviceClass_Int32, &err);
+		if (err != vr::TrackedProp_Success)
+			return false;
+		known.store(deviceClass, std::memory_order_relaxed);
+	}
+	return deviceClass == vr::TrackedDeviceClass_TrackingReference;
+}
+
+void ServerTrackedDeviceProvider::TransformReferencePose(uint32_t openVRID, vr::DriverPose_t& pose)
+{
+	const auto& tf = transforms[openVRID];
+	if (!tf.enabled)
+		return;
+
+	ApplyDeviceTransform(tf, pose);
+
+	if (hmdTracker.enabled.load(std::memory_order_acquire) && hmdTracker.followSlam && drift.valid)
+	{
+		ApplyInverseDrift(pose);
+		ApplyStayAligned(pose);
+	}
+}
+
+uint64_t ServerTrackedDeviceProvider::BeginReferencePose(uint32_t openVRID, const vr::DriverPose_t& pose, void* host, reference::SendFn send)
+{
+	if (openVRID >= vr::k_unMaxTrackedDeviceCount || !IsReferenceDevice(openVRID))
+		return 0;
+	return referencePoses.begin(openVRID, pose, host, send);
+}
+
+void ServerTrackedDeviceProvider::EndReferencePose(uint32_t openVRID, uint64_t token, const vr::DriverPose_t& pose)
+{
+	referencePoses.finish(openVRID, token, pose);
+}
+
+void ServerTrackedDeviceProvider::GetReferencePositions(protocol::ReferencePositions& out)
+{
+	out.count = 0;
+	referencePoses.eachRaw([&out](uint32_t id, const reference::Placement& placement) {
+		if (out.count >= protocol::MaxReferencePositions)
+			return;
+		out.openVRID[out.count] = id;
+		out.position[out.count] = placement.position;
+		out.count++;
+	});
+}
+
+void ServerTrackedDeviceProvider::RunFrame()
+{
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	double seconds = QpcSeconds(now);
+	if (seconds - referenceCheckTime < 0.05)
+		return;
+	referenceCheckTime = seconds;
+
+	reference::Refreshed refreshed = referencePoses.refresh(seconds, [this](uint32_t id, vr::DriverPose_t& pose) { TransformReferencePose(id, pose); });
+	referenceSends += refreshed.sent;
+	if (refreshed.sent > 0 && (refreshed.movedM > 0.02 || refreshed.turnedRad > 0.5 * POSE_PI / 180.0) && seconds - referenceLogTime > 1.0)
+	{
+		referenceLogTime = seconds;
+		LOG("Base station poses: alignment changed, sent %u again (moved up to %.1f cm / %.2f deg), %u sends in total",
+			refreshed.sent, refreshed.movedM * 100.0, refreshed.turnedRad * 180.0 / POSE_PI, referenceSends);
+	}
 }
 
 void ServerTrackedDeviceProvider::SetHmdTracker(const protocol::SetHmdTracker& cmd)
@@ -1051,6 +1139,43 @@ void ServerTrackedDeviceProvider::NoteTrackerState(bool trackerOK, bool usingSla
 	st.lastResult = tp.eTrackingResult;
 }
 
+void ServerTrackedDeviceProvider::KeepSmoothingOverBaseSwitch(uint32_t openVRID, const universe::Frame& frame, const vr::HmdVector3d_t& position, const vr::DriverPose_t& shown)
+{
+	auto& df = deviceFilters[openVRID];
+	if (df.valid && universe::FrameDistance(frame, df.frame) > 1e-4)
+	{
+		double inDriver = vecNorm(vecSub(position, df.position));
+		double inRoom = vecNorm(vecSub(universe::FrameApply(frame, position), universe::FrameApply(df.frame, df.position)));
+		if (inDriver > inRoom)
+		{
+			vr::DriverPose_t before = {};
+			before.qWorldFromDriverRotation = df.frame.q;
+			for (int i = 0; i < 3; i++)
+				before.vecWorldFromDriverTranslation[i] = df.frame.t.v[i];
+			TransformReferencePose(openVRID, before);
+
+			const universe::Frame shownBefore = { quaternionNormalize(before.qWorldFromDriverRotation), vecFromArray(before.vecWorldFromDriverTranslation) };
+			const universe::Frame shownNow = { quaternionNormalize(shown.qWorldFromDriverRotation), vecFromArray(shown.vecWorldFromDriverTranslation) };
+			const universe::Frame carry = universe::FrameMul(universe::FrameInv(shownNow), shownBefore);
+
+			df.rotationFilter.carry(carry.q);
+			df.translationFilter.carry(carry.q, carry.t);
+			if (velocityFrameDevice.load() != 1)
+			{
+				df.velocityFilter.carry(carry.q);
+				df.accelerationFilter.carry(carry.q);
+			}
+			if (angularFrameDevice.load() == 0)
+			{
+				df.angularVelocityFilter.carry(carry.q);
+				df.angularAccelerationFilter.carry(carry.q);
+			}
+		}
+	}
+	df.frame = frame;
+	df.position = position;
+}
+
 bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr::DriverPose_t& pose)
 {
 	if (openVRID >= vr::k_unMaxTrackedDeviceCount)
@@ -1077,22 +1202,22 @@ bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr:
 	if (followSlam && openVRID == hmdTracker.trackerID)
 		StoreTrackerSample(pose);
 
+	if (IsReferenceDevice(openVRID))
+	{
+		TransformReferencePose(openVRID, pose);
+		return true;
+	}
+
 	auto& tf = transforms[openVRID];
 	if (tf.enabled)
 	{
+		const universe::Frame arrivedFrame = { quaternionNormalize(pose.qWorldFromDriverRotation), vecFromArray(pose.vecWorldFromDriverTranslation) };
+		const vr::HmdVector3d_t arrivedPosition = vecFromArray(pose.vecPosition);
+
 		if (followSlam && openVRID != hmdTracker.trackerID && openVRID != hmdTracker.hmdID)
 			CompensateLatency(openVRID, pose);
 
-		pose.qWorldFromDriverRotation = tf.rotation * pose.qWorldFromDriverRotation;
-
-		pose.vecPosition[0] *= tf.scale;
-		pose.vecPosition[1] *= tf.scale;
-		pose.vecPosition[2] *= tf.scale;
-
-		vr::HmdVector3d_t rotatedTranslation = quaternionRotateVector(tf.rotation, pose.vecWorldFromDriverTranslation);
-		pose.vecWorldFromDriverTranslation[0] = rotatedTranslation.v[0] + tf.translation.v[0];
-		pose.vecWorldFromDriverTranslation[1] = rotatedTranslation.v[1] + tf.translation.v[1];
-		pose.vecWorldFromDriverTranslation[2] = rotatedTranslation.v[2] + tf.translation.v[2];
+		ApplyDeviceTransform(tf, pose);
 
 		// Follow mode: move the calibrated lighthouse device into the headset's SLAM space.
 		if (followSlam && drift.valid)
@@ -1110,6 +1235,7 @@ bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr:
 				df.reset();
 			else
 			{
+				KeepSmoothingOverBaseSwitch(openVRID, arrivedFrame, arrivedPosition, pose);
 				double fdt = FilterStep(df.lastUpdate, df.valid);
 				df.valid = true;
 				pose.qRotation = df.rotationFilter.filter(pose.qRotation, fdt);
