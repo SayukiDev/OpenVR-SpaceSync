@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Rust port of include/shared/Protocol.h (IPC protocol v19).
+// Rust port of include/shared/Protocol.h (IPC protocol v20).
 
 use std::mem::size_of;
 
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
+pub const MAX_REFERENCE_POSITIONS: usize = 16;
 pub const SPACESYNC_SOCKET_NAME: &str = "SpaceSyncCom";
 
 #[repr(C)]
@@ -50,6 +51,7 @@ pub enum RequestType {
     SetOneEuro = 5,
     GetStatus = 6,
     SetUniverseLock = 7,
+    GetReferencePositions = 8,
 }
 
 #[repr(u32)]
@@ -60,6 +62,7 @@ pub enum ResponseType {
     Handshake = 1,
     Success = 2,
     Status = 3,
+    ReferencePositions = 4,
 }
 
 #[repr(C)]
@@ -260,6 +263,14 @@ impl Default for DriverStatus {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReferencePositions {
+    pub count: u32,
+    pub open_vr_id: [u32; MAX_REFERENCE_POSITIONS],
+    pub position: [HmdVector3d; MAX_REFERENCE_POSITIONS],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub union RequestPayload {
     pub set_device_transform: SetDeviceTransform,
@@ -283,6 +294,11 @@ impl Request {
 
     pub fn get_status() -> Self {
         Self::empty(RequestType::GetStatus)
+    }
+
+    #[allow(dead_code)]
+    pub fn get_reference_positions() -> Self {
+        Self::empty(RequestType::GetReferencePositions)
     }
 
     pub fn set_device_transform(body: SetDeviceTransform) -> Self {
@@ -333,6 +349,7 @@ impl Request {
 pub union ResponsePayload {
     pub protocol: ProtocolHeader,
     pub status: DriverStatus,
+    pub reference_positions: ReferencePositions,
 }
 
 #[repr(C)]
@@ -374,6 +391,16 @@ impl Response {
             None
         }
     }
+
+    #[allow(dead_code)]
+    pub fn reference_positions(&self) -> Option<ReferencePositions> {
+        if self.kind == ResponseType::ReferencePositions {
+            // SAFETY: kind == ReferencePositions guarantees payload.reference_positions is active.
+            Some(unsafe { self.payload.reference_positions })
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -384,7 +411,7 @@ mod tests {
     #[test]
     fn protocol_abi_matches_cpp_driver() {
         assert_eq!(size_of::<Request>(), 216);
-        assert_eq!(size_of::<Response>(), 280);
+        assert_eq!(size_of::<Response>(), 464);
         assert_eq!(size_of::<ProtocolHeader>(), 4);
         assert_eq!(size_of::<SetDeviceTransform>(), 72);
         assert_eq!(size_of::<SetHmdTracker>(), 208);
@@ -393,6 +420,8 @@ mod tests {
         assert_eq!(size_of::<SetOneEuro>(), 72);
         assert_eq!(size_of::<SetUniverseLock>(), 8);
         assert_eq!(size_of::<DriverStatus>(), 272);
+        assert_eq!(size_of::<ReferencePositions>(), 456);
+        assert_eq!(offset_of!(ReferencePositions, position), 72);
 
         assert_eq!(offset_of!(Request, payload), 8);
         assert_eq!(offset_of!(Response, payload), 8);
